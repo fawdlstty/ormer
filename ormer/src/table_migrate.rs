@@ -129,6 +129,49 @@ pub(crate) fn norm_sql_fragment(value: &str) -> String {
     trim_redundant_parens(&no_quotes)
 }
 
+/// 剥掉声明侧 `columns`/`expression` 文本包裹整个列清单的外层括号（循环，
+/// 顶层逗号也剥——列清单语境下 `(a, b DESC)` 的括号属冗余包裹）。
+///
+/// `#[index(columns = "(a, b DESC)")]` 与 pg_get_indexdef 解析出的列文本
+/// （括号已被 parse_pg_index_definition 消费）比对前必须先剥，否则
+/// `norm_sql_fragment` 因"多列括号非冗余"而保留声明侧括号，两侧永不判等，
+/// 每次启动都计划 Drop+Create（2026-11-24 中心首页事故实证）。
+/// 渲染端 render_create_index 会重新包一层括号，剥掉恰好得到合法单层。
+fn strip_wrapping_parens_of_list(value: &str) -> String {
+    let mut current = collapse_whitespace(value);
+    for _ in 0..64 {
+        let trimmed = current.trim();
+        if !(trimmed.starts_with('(') && trimmed.ends_with(')')) || trimmed.len() < 2 {
+            return trimmed.to_string();
+        }
+        // 首个顶层闭括号必须配对到末字符（排除 `(a) + (b)` 多组拼接），
+        // 配不上即原样返回
+        let mut depth = 0usize;
+        let mut first_close_at_end: Option<bool> = None;
+        for (idx, ch) in trimmed.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && first_close_at_end.is_none() {
+                        first_close_at_end = Some(idx + ch.len_utf8() == trimmed.len());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if first_close_at_end != Some(true) || depth != 0 {
+            return trimmed.to_string();
+        }
+        let inner = trimmed[1..trimmed.len() - 1].trim();
+        if inner.is_empty() {
+            return trimmed.to_string();
+        }
+        current = inner.to_string();
+    }
+    current
+}
+
 /// 去掉 `::` 类型注解：`::` 后连续的标识符字符/方括号/点。
 /// 字符串字面量内的 `::` 不受影响（扫描时跳过单引号区段）。
 #[cfg_attr(not(feature = "postgresql"), allow(dead_code))]
@@ -411,7 +454,10 @@ pub(crate) fn match_index_semantics(
             return false;
         };
         let actual_columns_norm = norm_sql_fragment(&parsed.columns);
-        let expected_columns_norm = norm_sql_fragment(expected_expression_value);
+        // 防御性剥离：调用方可能传未剥包裹括号的声明原文（index_expression()
+        // 已在计划路径剥过，此处幂等再剥一次，保证比对与解析器口径一致）
+        let expected_columns_norm =
+            norm_sql_fragment(&strip_wrapping_parens_of_list(expected_expression_value));
         if actual_columns_norm != expected_columns_norm {
             return false;
         }
@@ -2230,17 +2276,18 @@ impl ExpectedIndexDef<'_> {
     }
 
     /// 表达式/显式列清单定义文本（全文向量、函数索引、列清单覆盖）。
+    /// 返回前剥掉包裹整个列清单的外层括号（见 strip_wrapping_parens_of_list）。
     pub(crate) fn index_expression(&self) -> Option<String> {
-        self.columns
+        let raw = self
+            .columns
             .iter()
             .find_map(|member| member.column.index_expression)
-            .map(str::to_string)
             .or_else(|| {
                 self.columns
                     .iter()
                     .find_map(|member| member.column.index_columns)
-                    .map(str::to_string)
-            })
+            })?;
+        Some(strip_wrapping_parens_of_list(raw))
     }
 
     /// 部分索引谓词。
@@ -2812,6 +2859,79 @@ mod tests {
             None,
             &actual
         ));
+    }
+
+    #[test]
+    fn index_semantics_matches_partial_list_index_with_wrapped_parens() {
+        // 2026-11-24 中心首页事故回归：声明 `columns = "(a, b DESC)"`（带包裹
+        // 括号）+ 谓词，实际索引来自 pg_get_indexdef（括号已被解析器消费），
+        // 必须语义判等，否则每次启动 Drop+Create 永不收敛。
+        let actual = ActualIndexFacts {
+            name: "idx_collect_exception_logs_pretty".to_string(),
+            columns: vec![],
+            unique: false,
+            valid: true,
+            method: Some("btree".to_string()),
+            definition: Some(
+                "CREATE INDEX idx_collect_exception_logs_pretty ON collect.collect_exception_logs \
+                 USING btree (project_id, zone_id, agvid, event_time DESC) \
+                 WHERE (pretty_detail = true)"
+                    .to_string(),
+            ),
+            predicate: Some("(pretty_detail = true)".to_string()),
+        };
+        // 声明侧带包裹括号 → 匹配
+        assert!(match_index_semantics(
+            false,
+            None,
+            &[],
+            Some("(project_id, zone_id, agvid, event_time DESC)"),
+            Some("pretty_detail = true"),
+            &actual
+        ));
+        // 声明侧不带括号 → 同样匹配
+        assert!(match_index_semantics(
+            false,
+            None,
+            &[],
+            Some("project_id, zone_id, agvid, event_time DESC"),
+            Some("pretty_detail = true"),
+            &actual
+        ));
+        // 谓词不同 → 不匹配
+        assert!(!match_index_semantics(
+            false,
+            None,
+            &[],
+            Some("(project_id, zone_id, agvid, event_time DESC)"),
+            Some("pretty_detail = false"),
+            &actual
+        ));
+        // 列定义漂移 → 不匹配
+        assert!(!match_index_semantics(
+            false,
+            None,
+            &[],
+            Some("(project_id, zone_id, agvid, event_time)"),
+            Some("pretty_detail = true"),
+            &actual
+        ));
+    }
+
+    #[test]
+    fn strip_wrapping_parens_of_list_cases() {
+        assert_eq!(
+            strip_wrapping_parens_of_list("(project_id, zone_id, agvid, event_time DESC)"),
+            "project_id, zone_id, agvid, event_time DESC"
+        );
+        // 多层包裹全剥
+        assert_eq!(strip_wrapping_parens_of_list("((a, b))"), "a, b");
+        // 无括号原样
+        assert_eq!(strip_wrapping_parens_of_list("a, b DESC"), "a, b DESC");
+        // 首括号配不到末字符（表达式拼接）不动
+        assert_eq!(strip_wrapping_parens_of_list("(a) + (b)"), "(a) + (b)");
+        // 单列冗余包裹也剥
+        assert_eq!(strip_wrapping_parens_of_list("(to_tsvector(title))"), "to_tsvector(title)");
     }
 
     #[test]

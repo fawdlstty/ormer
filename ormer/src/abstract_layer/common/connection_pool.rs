@@ -1028,11 +1028,21 @@ impl ManualPool {
 
     /// 原子预占一个连接名额，已达 max_size 时返回 false
     fn reserve_slot(&self) -> bool {
-        self.total_connections
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |total| {
-                (total < self.config.max_size).then_some(total + 1)
-            })
-            .is_ok()
+        let mut total = self.total_connections.load(Ordering::SeqCst);
+        loop {
+            if total >= self.config.max_size {
+                return false;
+            }
+            match self.total_connections.compare_exchange_weak(
+                total,
+                total + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => total = actual,
+            }
+        }
     }
 
     /// 回退一个已预占的连接名额

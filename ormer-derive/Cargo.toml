@@ -1,11 +1,10 @@
 [package]
 name = "ormer-derive"
-version = "0.2.28"
+version = "0.2.29"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/fawdlstty/ormer"
-homepage = "https://github.com/fawdlstty/ormer"
 description = "A minimalist ORM framework that supports SQLite, PostgreSQL, MySQL, and SqlServer"
 authors = ["fawdlstty<f@fawdlstty.com>"]
 keywords = ["orm", "database"]

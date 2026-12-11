@@ -1,17 +1,22 @@
 [package]
 name = "ormer"
-version = "0.2.28"
+version = "0.2.29"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/fawdlstty/ormer"
-homepage = "https://github.com/fawdlstty/ormer"
 description = "A minimalist ORM framework that supports SQLite, PostgreSQL, MySQL, and SqlServer"
 authors = ["fawdlstty<f@fawdlstty.com>"]
 keywords = ["orm", "database"]
 categories = []
 readme = "../README.md"
 exclude = ["src/main.rs"]
+
+# cargo test --features full
+# cargo clippy --features full --all-targets -- -D warnings
+# cargo publish --allow-dirty --registry crates-io -p ormer-derive
+# cargo publish --allow-dirty --registry crates-io -p ormer
+# python deploy_doc.py
 
 [lib]
 name = "ormer"
@@ -23,8 +28,7 @@ async-trait = "0.1.92"
 byteorder = "1.5"
 bytes = "1.12.1"
 futures = "0.3.34"
-ormer-derive = { version = "0.2.28", path = "../ormer-derive" }
-paste = "1.0"
+ormer-derive = { version = "0.2.29", path = "../ormer-derive" }
 tokio = { version = "1.53.1", features = ["full"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 uuid = { version = "1.26.0", features = ["serde"] }
@@ -74,9 +78,3 @@ mssql = ["dep:tiberius", "dep:tokio-util"]
 duckdb = ["sqlite", "dep:duckdb"]
 clickhouse = ["sqlite", "dep:clickhouse", "dep:serde"]
 influxdb = ["dep:reqwest"]
-
-# cargo test --features full
-# cargo clippy --features full --all-targets -- -D warnings
-# cargo publish -p ormer-derive --allow-dirty --registry crates-io
-# cargo publish -p ormer --allow-dirty --registry crates-io
-# python deploy_doc.py

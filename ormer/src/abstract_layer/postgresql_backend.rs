@@ -2042,19 +2042,54 @@ pub(crate) fn hypertable_columnstore_sql<T: crate::model::Model>(
         None => String::new(),
     };
     let default_orderby = format!("{time_column} DESC");
-    let orderby = sql_string_literal(
-        config
-            .and_then(|config| config.order_by)
-            .unwrap_or(default_orderby.as_str()),
-    );
+    let orderby_raw = config
+        .and_then(|config| config.order_by)
+        .unwrap_or(default_orderby.as_str());
+    let orderby = sql_string_literal(orderby_raw);
     let interval = match config.and_then(|config| config.after) {
         Some(after) => after.to_string(),
         None => chunk_interval.to_interval_string(),
     };
+    // 幂等跳过检查用的期望参数数组：与 timescaledb_information.compression_settings
+    // 视图逐列聚合形态（attname 数组）比对。方向词（ASC/DESC）不纳入比对——视图
+    // 暴露的是列名，改方向不改列的场景可忽略（列名/segmentby 变更才是真实重配
+    // 场景）；视图查询失败（旧版 TimescaleDB 无此视图）走原有 EXCEPTION 降级。
+    let expected_segmentby_array =
+        expected_name_array_literal(effective_segmentby, false);
+    let expected_orderby_array = expected_name_array_literal(Some(orderby_raw), true);
 
     Some(format!(
         "DO $ormer_columnstore$\n\
+         DECLARE\n\
+         \x20   v_enabled boolean;\n\
+         \x20   v_seg name[];\n\
+         \x20   v_ord name[];\n\
          BEGIN\n\
+         \x20   -- 维护动作短锁等待：迁移遇长事务持锁时快速失败走 EXCEPTION 降级\n\
+         \x20   -- （列存是纯存储优化，失败不影响功能正确性，下轮迁移重试），\n\
+         \x20   -- 避免排队 ACCESS EXCLUSIVE 头阻塞同库其他查询（2026-11-17 jxgc）\n\
+         \x20   PERFORM set_config('lock_timeout', '2s', true);\n\
+         \x20   -- 幂等跳过检查：已是列存且 segmentby/orderby 列名一致则直接返回。\n\
+         \x20   -- PG 对 reloptions SET 无 no-op 检测，参数完全一致也取 ACCESS\n\
+         \x20   -- EXCLUSIVE，此前每次启动迁移都会重跑并挡死同库长事务。\n\
+         \x20   SELECT h.compression_enabled,\n\
+         \x20          COALESCE((SELECT array_agg(s.attname ORDER BY s.segmentby_column_index)\n\
+         \x20                      FROM timescaledb_information.compression_settings s\n\
+         \x20                     WHERE s.hypertable_schema = {schema_lit}\n\
+         \x20                       AND s.hypertable_name = {table_lit}\n\
+         \x20                       AND s.segmentby_column_index IS NOT NULL), ARRAY[]::name[]),\n\
+         \x20          COALESCE((SELECT array_agg(o.attname ORDER BY o.orderby_column_index)\n\
+         \x20                      FROM timescaledb_information.compression_settings o\n\
+         \x20                     WHERE o.hypertable_schema = {schema_lit}\n\
+         \x20                       AND o.hypertable_name = {table_lit}\n\
+         \x20                       AND o.orderby_column_index IS NOT NULL), ARRAY[]::name[])\n\
+         \x20     INTO v_enabled, v_seg, v_ord\n\
+         \x20     FROM timescaledb_information.hypertables h\n\
+         \x20    WHERE h.hypertable_schema = {schema_lit}\n\
+         \x20      AND h.hypertable_name = {table_lit};\n\
+         \x20   IF v_enabled AND v_seg = {expected_segmentby_array} AND v_ord = {expected_orderby_array} THEN\n\
+         \x20       RETURN;\n\
+         \x20   END IF;\n\
          \x20   ALTER TABLE {qualified} SET (timescaledb.columnstore = TRUE, timescaledb.segmentby = {segmentby}, timescaledb.orderby = {orderby});\n\
          \x20   CALL add_columnstore_policy({regclass}, after => INTERVAL '{interval}', if_not_exists => TRUE);\n\
          EXCEPTION\n\
@@ -2065,8 +2100,32 @@ pub(crate) fn hypertable_columnstore_sql<T: crate::model::Model>(
          \x20       EXCEPTION WHEN OTHERS THEN NULL;\n\
          \x20       END;\n\
          END\n\
-         $ormer_columnstore$;"
+         $ormer_columnstore$;",
+        schema_lit = sql_string_literal(schema),
+        table_lit = sql_string_literal(table_name),
+        expected_segmentby_array = expected_segmentby_array,
+        expected_orderby_array = expected_orderby_array,
     ))
+}
+
+/// 幂等跳过检查的期望数组字面量：把 `segmentby`/`orderby` 配置串（逗号分隔，
+/// orderby 项可带 ASC/DESC 方向词）拆成列名数组，形如 `ARRAY['a', 'b']::name[]`；
+/// 空配置生成 `ARRAY[]::name[]`。方向词仅用于剥离，不参与比对（见上注）。
+fn expected_name_array_literal(raw: Option<&str>, strip_direction: bool) -> String {
+    let items: Vec<String> = raw
+        .unwrap_or("")
+        .split(',')
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [name, dir] if strip_direction && (dir.eq_ignore_ascii_case("asc") || dir.eq_ignore_ascii_case("desc")) => {
+                (*name).to_string()
+            }
+            _ => part.to_string(),
+        })
+        .map(|name| sql_string_literal(&name))
+        .collect();
+    format!("ARRAY[{}]::name[]", items.join(", "))
 }
 
 /// 为已存在的路由子表补挂列存压缩（自适应）：旧版本 ormer 或外部创建的
@@ -7485,6 +7544,13 @@ mod route_columnstore_tests {
         assert!(sql.contains("timescaledb.compress = TRUE"));
         assert!(sql.contains("timescaledb.compress_segmentby = 'station'"));
         assert!(sql.contains("SELECT add_compression_policy('public.routed_pk_events_val', compress_after => INTERVAL '1 day', if_not_exists => TRUE)"));
+        // 幂等跳过检查 + 短锁等待（2026-11-17 jxgc 长事务锁修复）：稳态启动
+        // 不再无条件 ALTER 取 ACCESS EXCLUSIVE；orderby 方向词剥离后按列名比对
+        assert!(sql.contains("PERFORM set_config('lock_timeout', '2s', true)"));
+        assert!(sql.contains("timescaledb_information.compression_settings"));
+        assert!(sql.contains(
+            "IF v_enabled AND v_seg = ARRAY['station']::name[] AND v_ord = ARRAY['time']::name[] THEN"
+        ));
     }
 
     #[test]
